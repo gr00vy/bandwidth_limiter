@@ -16,9 +16,13 @@ echo "=========================================================="
 if [ "$EUID" -ne 0 ]; then
     echo ""
     echo ">>> BandwidthLimiter requires administrator privileges for kernel Traffic Control (tc)."
-    echo ">>> Requesting sudo access..."
+    echo ">>> Requesting access..."
     echo ""
-    exec sudo "$0" "$@"
+    if command -v pkexec >/dev/null 2>&1; then
+        exec pkexec env DISPLAY="$DISPLAY" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" "$DIR/run.sh" "$@"
+    else
+        exec sudo "$0" "$@"
+    fi
 fi
 
 # 2. Check venv
@@ -54,11 +58,18 @@ fi
 
 # 4. Launch GTK4 Desktop GUI natively for desktop user
 echo "Launching GTK4 / Libadwaita Desktop GUI..."
+
 if [ -n "$SUDO_USER" ]; then
-    USER_UID=$(id -u "$SUDO_USER")
+    REAL_USER="$SUDO_USER"
+elif [ -n "$PKEXEC_UID" ]; then
+    REAL_USER=$(id -un "$PKEXEC_UID")
+fi
+
+if [ -n "$REAL_USER" ]; then
+    USER_UID=$(id -u "$REAL_USER")
     USER_DBUS="unix:path=/run/user/${USER_UID}/bus"
 
-    exec sudo -u "$SUDO_USER" \
+    exec sudo -u "$REAL_USER" \
         DISPLAY="${DISPLAY:-:1}" \
         WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
         XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${USER_UID}}" \

@@ -17,7 +17,7 @@ This project was built to bring a native, modern, **NetLimiter-like user experie
 
 - **Modern GTK4 / Libadwaita Interface**: Sleek dark mode GUI with process tree table, real-time throughput graphs, and persistent rule manager.
 - **Egress Upload Shaping**: Uses Linux `tc` HTB (Hierarchical Token Bucket) rate classes and `nftables` `socket cgroupv2` packet marking on `output` hooks.
-- **Ingress Download Policing**: Uses native `BPF_CGROUP_INET_INGRESS` eBPF token-bucket programs attached to `cgroup v2` paths for direct, zero-IFB download rate policing.
+- **Ingress Download Policing**: Uses Linux `tc` HTB rate classes on an `ifb0` virtual interface combined with `connmark` connection tracking to safely shape incoming traffic.
 - **Interactive Toggles & Local Persistence**: Double-click any process or check its `Enabled` toggle to apply or remove bandwidth limits instantly without losing your configured speed settings.
 - **Privileged Background Daemon**: Architecture separates the unprivileged GTK GUI from a privileged background daemon running over Unix domain sockets.
 
@@ -49,6 +49,23 @@ To add a launcher icon to your desktop application menu:
 ```bash
 ./install_desktop.sh
 ```
+
+---
+
+## How to Use (Important Workflow)
+
+Bandwidth Limiter works by inspecting and tagging network connections when they are first established. Because of how the Linux kernel tracks connections, **limits are only applied to *new* connections established after a rule is enabled**.
+
+If you want to throttle an active, ongoing download in applications like Firefox, Google Chrome, or LM Studio, follow this workflow:
+
+1. **Find the App**: Locate the application (e.g., `firefox`) in the *Processes & Connections* tab.
+2. **Enable the Limit**: Double-click the app or toggle its switch to set and enable your desired Download/Upload limits.
+3. **Interrupt the Connection**: Go to the application and force it to open a new connection.
+   - *For Web Browsers (Firefox/Chrome)*: **Pause** the active download, wait a few seconds, and click **Resume**.
+   - *For other apps*: Restart the download or temporarily restart the application itself.
+4. **Result**: When the download resumes, it will negotiate a brand-new connection with the server. Bandwidth Limiter will instantly catch this new connection and enforce your requested limits!
+
+All enabled rules are persistent and will automatically apply to any future connections made by that application.
 
 ---
 

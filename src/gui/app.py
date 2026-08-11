@@ -240,10 +240,7 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
         add_row.add_suffix(add_btn)
         self.rules_group.add(add_row)
 
-        self.rules_list_box = Gtk.ListBox()
-        self.rules_list_box.set_selection_mode(Gtk.SelectionMode.NONE)
-        self.rules_list_box.add_css_class("boxed-list")
-        self.rules_group.add(self.rules_list_box)
+        self._current_rule_rows = []
 
         return page
 
@@ -309,7 +306,15 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
         self.ipc_client.delete_rule(rule_id)
 
     def _update_rules_tab(self, rules: dict):
-        if not hasattr(self, "rules_list_box"):
+        try:
+            self._real_update_rules_tab(rules)
+        except Exception as e:
+            with open("/tmp/gui_crash.log", "w") as f:
+                import traceback
+                f.write(traceback.format_exc())
+
+    def _real_update_rules_tab(self, rules: dict):
+        if not hasattr(self, "rules_group"):
             return
 
         import json
@@ -318,16 +323,15 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
             return
         self._last_rendered_rules = rules_hash
 
-        # Clear previous rows from rules_list_box
-        while True:
-            child = self.rules_list_box.get_first_child()
-            if not child:
-                break
-            self.rules_list_box.remove(child)
+        # Remove previous dynamic rows
+        for child in getattr(self, "_current_rule_rows", []):
+            self.rules_group.remove(child)
+        self._current_rule_rows = []
 
         if not rules:
             empty_row = Adw.ActionRow(title="No Active Rules Saved", subtitle="Click 'Add New Limit Rule' above or double-click a process in the main grid.")
-            self.rules_list_box.append(empty_row)
+            self.rules_group.add(empty_row)
+            self._current_rule_rows.append(empty_row)
             return
 
         for r_id, r in list(rules.items()):
@@ -357,7 +361,8 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
             del_btn.connect("clicked", lambda b, rule_id=r_id: self._delete_rule(rule_id))
             row.add_suffix(del_btn)
 
-            self.rules_list_box.append(row)
+            self.rules_group.add(row)
+            self._current_rule_rows.append(row)
 
     def _build_chart_tab(self) -> Gtk.Widget:
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -442,6 +447,13 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
             self._fetching_snapshot = False
 
     def _apply_snapshot_update(self, res: dict):
+        try:
+            with open("/tmp/gui_snapshot.log", "a") as f:
+                import json
+                f.write(f"Snapshot update: {json.dumps(res)}\n")
+        except:
+            pass
+
         if not res or res.get("status") != "ok":
             if res and res.get("message"):
                 logger.warning(f"Snapshot poll failed: {res.get('message')}")
@@ -553,9 +565,6 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
 
         self.tree_view.expand_all()
 
-    def _update_rules_tab(self, rules: dict):
-        # Re-populate rules preferences group cleanly
-        pass
 
 class BandwidthLimiterApp(Adw.Application):
     def __init__(self):
