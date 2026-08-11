@@ -135,12 +135,13 @@ class TCEngine:
             self._setup_root_htb_tree(self.ifb_interface)
 
             # 5. Redirect ingress traffic from physical interface to IFB interface
-            # Chain: action ct (force conntrack lookup, attaches entry to skb->nfct)
-            #     -> action connmark (reads ct->mark from skb->nfct, sets skb->mark)
-            #     -> action mirred (redirects marked packet to ifb0)
-            # Without 'action ct', act_connmark's manual tuple fallback fails for most packets.
+            # Uses 'action connmark' to restore conntrack mark (saved during egress output)
+            # to skb->mark BEFORE 'action mirred' redirects the packet to ifb0.
+            # This way tc filter fw on ifb0 can classify downloads by the restored mark.
+            # NOTE: Do NOT add 'action ct' here, as forcing netfilter on the raw wireless ingress 
+            # queue crashes the driver due to GRO (Generic Receive Offload) conflicts.
             self._run_cmd(["tc", "qdisc", "add", "dev", self.interface, "handle", "ffff:", "ingress"], check=True, raise_on_error=True)
-            self._run_cmd(["tc", "filter", "add", "dev", self.interface, "parent", "ffff:", "protocol", "all", "prio", "1", "u32", "match", "u32", "0", "0", "action", "ct", "action", "connmark", "action", "mirred", "egress", "redirect", "dev", self.ifb_interface], check=True, raise_on_error=True)
+            self._run_cmd(["tc", "filter", "add", "dev", self.interface, "parent", "ffff:", "protocol", "all", "prio", "1", "u32", "match", "u32", "0", "0", "action", "connmark", "action", "mirred", "egress", "redirect", "dev", self.ifb_interface], check=True, raise_on_error=True)
 
             # 6. Setup nftables infrastructure for upload marking + conntrack mark saving
             self._setup_nftables()

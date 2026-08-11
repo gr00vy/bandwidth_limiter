@@ -312,6 +312,12 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
         if not hasattr(self, "rules_list_box"):
             return
 
+        import json
+        rules_hash = json.dumps(rules, sort_keys=True)
+        if getattr(self, "_last_rendered_rules", None) == rules_hash:
+            return
+        self._last_rendered_rules = rules_hash
+
         # Clear previous rows from rules_list_box
         while True:
             child = self.rules_list_box.get_first_child()
