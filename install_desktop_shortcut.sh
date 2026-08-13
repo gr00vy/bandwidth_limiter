@@ -16,6 +16,7 @@ Icon=network-transmit-receive-symbolic
 Terminal=false
 Type=Application
 Categories=Network;Monitor;System;
+StartupWMClass=org.bandwidthlimiter.app
 EOF
 
 chmod +x "$DESKTOP_FILE"
