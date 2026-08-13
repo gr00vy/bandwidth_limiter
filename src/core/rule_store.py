@@ -62,7 +62,7 @@ class RuleStore:
             logger.error(f"Failed to save rules to '{self.config_path}': {e}")
             return False
 
-    def add_or_update_rule(self, rule_id: str, target_type: str, target_value: str, dl_limit: str = None, ul_limit: str = None, priority: str = "Normal", enabled: bool = True, name: str = "") -> dict:
+    def add_or_update_rule(self, rule_id: str, target_type: str, target_value: str, dl_limit: str = None, ul_limit: str = None, dl_enabled: bool = None, ul_enabled: bool = None, priority: str = "Normal", enabled: bool = True, name: str = "") -> dict:
         """Add a new rule or update an existing rule, preserving previously set rate strings if rule is toggled."""
         t_type_lower = target_type.lower()
         t_val_str = str(target_value).strip().lower()
@@ -73,25 +73,29 @@ class RuleStore:
             for r_v in self.rules.values():
                 if r_v.get("target_type", "").lower() == t_type_lower:
                     rv_val = str(r_v.get("target_value", "")).strip().lower()
-                    if rv_val == t_val_str or (t_val_str and (t_val_str in rv_val or rv_val in t_val_str)):
+                    if rv_val == t_val_str:
                         existing = r_v
                         rule_id = r_v.get("id", rule_id)
                         break
 
         if existing:
-            if not dl_limit or dl_limit == "0":
+            if dl_limit is None:
                 dl_limit = existing.get("dl_limit", "0")
-            if not ul_limit or ul_limit == "0":
+            if ul_limit is None:
                 ul_limit = existing.get("ul_limit", "0")
-            if not priority or priority == "Normal":
-                priority = existing.get("priority", priority)
+            if dl_enabled is None:
+                dl_enabled = existing.get("dl_enabled", True)
+            if ul_enabled is None:
+                ul_enabled = existing.get("ul_enabled", True)
+            if priority is None:
+                priority = existing.get("priority", "Normal")
 
         # Remove any existing old rules for the exact same target entity or process family
         to_delete = []
         for r_k, r_v in list(self.rules.items()):
             if r_k != rule_id and r_v.get("target_type", "").lower() == t_type_lower:
                 rv_val = str(r_v.get("target_value", "")).strip().lower()
-                if rv_val == t_val_str or (t_val_str and (t_val_str in rv_val or rv_val in t_val_str)):
+                if rv_val == t_val_str:
                     to_delete.append(r_k)
         for dk in to_delete:
             del self.rules[dk]
@@ -103,6 +107,8 @@ class RuleStore:
             "target_value": target_value,
             "dl_limit": dl_limit or "0",
             "ul_limit": ul_limit or "0",
+            "dl_enabled": True if dl_enabled is None else dl_enabled,
+            "ul_enabled": True if ul_enabled is None else ul_enabled,
             "priority": priority,
             "enabled": enabled
         }

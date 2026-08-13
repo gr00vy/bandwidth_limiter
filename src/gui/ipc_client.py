@@ -59,7 +59,7 @@ class IPCClient:
     def get_snapshot(self) -> dict:
         return self.send_request("get_snapshot")
 
-    def set_rule(self, target_type: str, target_value: str, dl_limit: str, ul_limit: str, priority: str = "Normal", enabled: bool = True, rule_id: str = None, name: str = "") -> dict:
+    def set_rule(self, target_type: str, target_value: str, dl_limit: str, ul_limit: str, dl_enabled: bool = True, ul_enabled: bool = True, priority: str = "Normal", enabled: bool = True, rule_id: str = None, name: str = "") -> dict:
         return self.send_request(
             "set_rule",
             id=rule_id,
@@ -67,6 +67,8 @@ class IPCClient:
             target_value=target_value,
             dl_limit=dl_limit,
             ul_limit=ul_limit,
+            dl_enabled=dl_enabled,
+            ul_enabled=ul_enabled,
             priority=priority,
             enabled=enabled,
             name=name
@@ -77,3 +79,6 @@ class IPCClient:
 
     def toggle_rule(self, rule_id: str, enabled: bool = None) -> dict:
         return self.send_request("toggle_rule", id=rule_id, enabled=enabled)
+
+    def stop_daemon(self) -> dict:
+        return self.send_request("stop_daemon")

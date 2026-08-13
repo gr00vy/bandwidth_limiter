@@ -54,6 +54,13 @@ class DaemonService:
             logger.warning(f"Could not write daemon PID file: {e}")
 
     def _resolve_socket_path(self) -> str:
+        for p in SOCKET_PATHS:
+            try:
+                parent_dir = os.path.dirname(p)
+                if os.access(parent_dir, os.W_OK):
+                    return p
+            except Exception:
+                pass
         return "/tmp/bandwidth-limiter.sock"
 
     def initialize_tc(self):
@@ -65,32 +72,12 @@ class DaemonService:
             logger.warning("Daemon is NOT running as root (euid != 0). Kernel TC rules will be simulated or require sudo.")
 
     def sync_rules(self):
-        """Synchronize active process rules with TC engine and update cached snapshot."""
-        # 1. Update cached snapshot asynchronously
-        try:
-            self.cached_snapshot = self.process_monitor.get_full_snapshot()
-        except Exception as e:
-            logger.error(f"Error computing process snapshot: {e}")
+        """Synchronize active process rules with TC engine."""
 
         if os.geteuid() != 0:
             return
 
         enabled_rules = self.rule_store.get_enabled_rules()
-        running_procs = self.cached_snapshot.get("processes", [])
-
-        # Track PIDs running right now
-        current_pids_by_name = {}
-        for proc in running_procs:
-            p_name = proc["name"].lower()
-            p_exe = os.path.basename(proc["exe"]).lower() if proc["exe"] else ""
-            if p_name not in current_pids_by_name:
-                current_pids_by_name[p_name] = []
-            current_pids_by_name[p_name].append(proc["pid"])
-            if p_exe and p_exe != p_name:
-                if p_exe not in current_pids_by_name:
-                    current_pids_by_name[p_exe] = []
-                current_pids_by_name[p_exe].append(proc["pid"])
-
         current_active_rule_ids = set()
 
         for rule_id, rule in list(enabled_rules.items()):
@@ -109,7 +96,16 @@ class DaemonService:
                     active_data.get("target_value") == t_val and
                     active_data.get("dl_rate_str") == rule.get("dl_limit", "0") and
                     active_data.get("ul_rate_str") == rule.get("ul_limit", "0") and
+                    active_data.get("dl_enabled", True) == rule.get("dl_enabled", True) and
+                    active_data.get("ul_enabled", True) == rule.get("ul_enabled", True) and
                     active_data.get("priority") == rule.get("priority", "Normal")):
+                    
+                    import time
+                    now = time.time()
+                    if now - active_data.get("last_pid_refresh", 0) >= 10.0:
+                        self.tc_engine.refresh_rule_pids(rule_id)
+                        active_data["last_pid_refresh"] = now
+                        
                     continue
 
             self.tc_engine.set_rule(
@@ -118,6 +114,8 @@ class DaemonService:
                 target_value=t_val,
                 dl_rate_str=rule.get("dl_limit", "0"),
                 ul_rate_str=rule.get("ul_limit", "0"),
+                dl_enabled=rule.get("dl_enabled", True),
+                ul_enabled=rule.get("ul_enabled", True),
                 priority=rule.get("priority", "Normal")
             )
 
@@ -140,6 +138,8 @@ class DaemonService:
             t_val = request.get("target_value", "")
             dl_limit = request.get("dl_limit", "0")
             ul_limit = request.get("ul_limit", "0")
+            dl_enabled = request.get("dl_enabled", True)
+            ul_enabled = request.get("ul_enabled", True)
             priority = request.get("priority", "Normal")
             enabled = request.get("enabled", True)
             name = request.get("name", "")
@@ -150,6 +150,8 @@ class DaemonService:
                 target_value=t_val,
                 dl_limit=dl_limit,
                 ul_limit=ul_limit,
+                dl_enabled=dl_enabled,
+                ul_enabled=ul_enabled,
                 priority=priority,
                 enabled=enabled,
                 name=name
@@ -163,6 +165,8 @@ class DaemonService:
                     target_value=t_val,
                     dl_rate_str=dl_limit,
                     ul_rate_str=ul_limit,
+                    dl_enabled=dl_enabled,
+                    ul_enabled=ul_enabled,
                     priority=priority
                 )
 
@@ -175,12 +179,6 @@ class DaemonService:
             r_id = request.get("id")
             if r_id:
                 self.rule_store.delete_rule(r_id)
-                if os.geteuid() == 0:
-                    try:
-                        loop = asyncio.get_running_loop()
-                        loop.run_in_executor(None, self.sync_rules)
-                    except Exception:
-                        self.sync_rules()
                 return {"status": "ok"}
             return {"status": "error", "message": "Missing rule id"}
 
@@ -189,17 +187,20 @@ class DaemonService:
             enabled = request.get("enabled")
             if r_id:
                 self.rule_store.toggle_rule(r_id, enabled)
-                if os.geteuid() == 0:
-                    try:
-                        loop = asyncio.get_running_loop()
-                        loop.run_in_executor(None, self.sync_rules)
-                    except Exception:
-                        self.sync_rules()
                 return {"status": "ok"}
             return {"status": "error", "message": "Missing rule id"}
 
         elif action == "get_rules":
             return {"status": "ok", "rules": self.rule_store.get_all_rules()}
+
+        elif action == "stop_daemon":
+            logger.info("Received stop_daemon command via IPC. Shutting down...")
+            loop = asyncio.get_running_loop()
+            def do_stop():
+                self.stop()
+                os._exit(0)
+            loop.call_later(0.1, do_stop)
+            return {"status": "ok"}
 
         else:
             return {"status": "error", "message": f"Unknown action '{action}'"}
@@ -281,7 +282,28 @@ class DaemonService:
                 pass
 
         server = await asyncio.start_unix_server(self._client_connected, path=self.socket_path)
-        os.chmod(self.socket_path, 0o777)  # Allow non-root GUI client access
+        
+        try:
+            sudo_uid_str = os.environ.get("SUDO_UID") or os.environ.get("PKEXEC_UID") or "-1"
+            sudo_uid = int(sudo_uid_str)
+            
+            if sudo_uid != -1:
+                sudo_gid_str = os.environ.get("SUDO_GID") or "-1"
+                sudo_gid = int(sudo_gid_str)
+                if sudo_gid == -1:
+                    import pwd
+                    try:
+                        sudo_gid = pwd.getpwuid(sudo_uid).pw_gid
+                    except Exception:
+                        sudo_gid = sudo_uid
+                        
+                os.chown(self.socket_path, sudo_uid, sudo_gid)
+                os.chmod(self.socket_path, 0o600)  # Owner rw only
+            else:
+                os.chmod(self.socket_path, 0o660)  # Fallback to rw for group
+        except Exception as e:
+            logger.warning(f"Failed to secure socket permissions: {e}")
+            
         logger.info(f"BandwidthLimiter Daemon listening on Unix socket: {self.socket_path}")
 
         asyncio.create_task(self._sync_loop())

@@ -127,7 +127,18 @@ class TCEngine:
 
             # 2. Load IFB kernel module and bring interface UP
             self._run_cmd(["modprobe", "ifb", "numifbs=1"], check=False, raise_on_error=False)
-            self._run_cmd(["ip", "link", "set", "dev", self.ifb_interface, "up"], check=True, raise_on_error=True)
+            
+            ifb_up = False
+            for _ in range(10):
+                ret, _, _ = self._run_cmd(["ip", "link", "set", "dev", self.ifb_interface, "up"], check=False, raise_on_error=False)
+                if ret == 0:
+                    ifb_up = True
+                    break
+                time.sleep(0.5)
+                
+            if not ifb_up:
+                logger.error(f"Critical Startup Failure: The virtual interface '{self.ifb_interface}' could not be brought up after 5 seconds. Ensure the 'ifb' kernel module is installed and supported by your system.")
+                return False
 
             # 3. Setup root HTB qdisc tree on physical interface (Uploads / Egress)
             self._setup_root_htb_tree(self.interface)
@@ -185,7 +196,7 @@ class TCEngine:
         self._next_class_minor += 1
         return class_id
 
-    def set_rule(self, rule_id: str, target_type: str, target_value: str, dl_rate_str: str, ul_rate_str: str, priority: str = "Normal") -> bool:
+    def set_rule(self, rule_id: str, target_type: str, target_value: str, dl_rate_str: str, ul_rate_str: str, dl_enabled: bool = True, ul_enabled: bool = True, priority: str = "Normal") -> bool:
         """
         Phase 1 & Phase 2: Per-application DL & UL rate enforcement & live parameter updates.
         """
@@ -194,8 +205,8 @@ class TCEngine:
                 return False
 
         try:
-            dl_bps = self.parse_rate_to_bps(dl_rate_str)
-            ul_bps = self.parse_rate_to_bps(ul_rate_str)
+            dl_bps = self.parse_rate_to_bps(dl_rate_str) if dl_enabled else 0
+            ul_bps = self.parse_rate_to_bps(ul_rate_str) if ul_enabled else 0
             ul_rate_tc = self.format_bps_to_tc_rate(ul_bps)
             dl_rate_tc = self.format_bps_to_tc_rate(dl_bps)
             prio_num = 1 if priority.lower() == "high" else (6 if priority.lower() == "low" else 3)
@@ -218,6 +229,8 @@ class TCEngine:
 
                 data["dl_rate_str"] = dl_rate_str
                 data["ul_rate_str"] = ul_rate_str
+                data["dl_enabled"] = dl_enabled
+                data["ul_enabled"] = ul_enabled
                 data["dl_bps"] = dl_bps
                 data["ul_bps"] = ul_bps
                 data["priority"] = priority
@@ -263,6 +276,8 @@ class TCEngine:
                 "target_value": target_value,
                 "dl_rate_str": dl_rate_str,
                 "ul_rate_str": ul_rate_str,
+                "dl_enabled": dl_enabled,
+                "ul_enabled": ul_enabled,
                 "dl_bps": dl_bps,
                 "ul_bps": ul_bps,
                 "priority": priority,
@@ -351,25 +366,13 @@ class TCEngine:
                 
         return rates
 
-    def _get_app_root_name(self, proc: psutil.Process) -> str:
-        """Find the root application name for a process by walking parent chain."""
-        SYSTEM_PARENTS = ('systemd', 'init', 'gnome-shell', 'systemd-exec', 'snapd', 'gdm', 'gdm-session-worker', 'lightdm', 'sddm')
-        curr = proc
-        while True:
-            try:
-                parent = curr.parent()
-                if not parent or parent.pid <= 1 or parent.name().lower() in SYSTEM_PARENTS:
-                    r_name = curr.name()
-                    try:
-                        cmd = curr.cmdline()
-                        if cmd:
-                            r_name = os.path.basename(cmd[0])
-                    except Exception:
-                        pass
-                    return r_name.lower()
-                curr = parent
-            except Exception:
-                return (curr.name() if curr else "").lower()
+    def refresh_rule_pids(self, rule_id: str):
+        """Continuously re-evaluates and assigns new PIDs to the rule's cgroup without tearing down the TC class."""
+        if rule_id not in self.active_classes:
+            return
+        data = self.active_classes[rule_id]
+        cgroup_dir = os.path.join(CGROUP_BASE_DIR, data["cgroup_name"])
+        self._assign_target_pids_to_cgroup(data["target_type"], data["target_value"], cgroup_dir)
 
     def _assign_target_pids_to_cgroup(self, target_type: str, target_value: str, cgroup_dir: str):
         """Find target PIDs and move them recursively into cgroup v2 cgroup.procs."""
@@ -389,31 +392,16 @@ class TCEngine:
                     pass
             else:
                 t_low = t_val.lower()
-                for p in psutil.process_iter(['pid', 'name', 'exe', 'cmdline']):
+                for p in psutil.process_iter(['pid', 'name', 'exe']):
                     try:
-                        root_name = self._get_app_root_name(p)
                         p_name = (p.info['name'] or "").lower()
                         p_exe = os.path.basename(p.info['exe'] or "").lower()
-                        cmd = [c.lower() for c in (p.info['cmdline'] or [])]
+                        p_simple = p_name.split(" ")[0].strip()
                         
-                        if t_low in root_name or t_low in p_name or t_low in p_exe or any(t_low in c for c in cmd):
+                        if t_low == p_name or t_low == p_exe or t_low == p_simple:
                             pids.add(p.info['pid'])
                     except Exception:
                         continue
-
-            # Read /sys/fs/cgroup system paths to capture snap/container PIDs
-            try:
-                for cg_file in glob.glob("/sys/fs/cgroup/**/cgroup.procs", recursive=True):
-                    if CGROUP_BASE_DIR not in cg_file and t_val.lower() in cg_file.lower():
-                        try:
-                            with open(cg_file, "r") as f:
-                                for line in f:
-                                    if line.strip().isdigit():
-                                        pids.add(int(line.strip()))
-                        except Exception:
-                            pass
-            except Exception:
-                pass
 
             # Gather all recursive child processes across all matched PIDs
             child_pids = set()
@@ -444,14 +432,18 @@ class TCEngine:
                 except Exception:
                     pass
 
-        # Write PIDs into cgroup.procs
+        # Write PIDs into cgroup.procs efficiently with a single file handle
         procs_file = os.path.join(cgroup_dir, "cgroup.procs")
-        for pid in pids:
-            try:
-                with open(procs_file, "a") as f:
-                    f.write(f"{pid}\n")
-            except Exception:
-                pass
+        try:
+            with open(procs_file, "a") as f:
+                for pid in pids:
+                    try:
+                        f.write(f"{pid}\n")
+                        f.flush()  # Kernel requires flush per PID write
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.warning(f"Could not open cgroup.procs for {cgroup_dir}: {e}")
 
     def _cleanup_cgroup_dir(self, cgroup_dir: str):
         """Evict PIDs to user.slice and os.rmdir a cgroup directory."""
@@ -500,6 +492,12 @@ class TCEngine:
         if mark_hex:
             self._run_cmd(["tc", "filter", "del", "dev", self.interface, "parent", "1:0", "prio", "1", "handle", mark_hex, "fw"], check=False, raise_on_error=False)
             self._run_cmd(["tc", "filter", "del", "dev", self.ifb_interface, "parent", "1:0", "prio", "1", "handle", mark_hex, "fw"], check=False, raise_on_error=False)
+
+        # Delete SFQ qdiscs on physical interface and IFB interface
+        class_minor = data.get("class_minor")
+        if class_minor:
+            self._run_cmd(["tc", "qdisc", "del", "dev", self.interface, "handle", f"{class_minor}:"], check=False, raise_on_error=False)
+            self._run_cmd(["tc", "qdisc", "del", "dev", self.ifb_interface, "handle", f"{class_minor}:"], check=False, raise_on_error=False)
 
         # Delete TC classes on physical interface and IFB interface
         self._run_cmd(["tc", "class", "del", "dev", self.interface, "classid", class_id], check=False, raise_on_error=False)

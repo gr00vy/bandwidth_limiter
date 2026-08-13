@@ -71,11 +71,41 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
             pass
 
     def _on_close_request(self, window):
+        if getattr(self, "_bypass_close", False):
+            return False
+
         w = self.get_width()
         h = self.get_height()
         if w > 200 and h > 200:
             self._save_saved_size(w, h)
-        return False
+
+        dialog = Adw.MessageDialog(
+            transient_for=self,
+            heading="Exit Bandwidth Limiter",
+            body="Do you want to:\n\n• Close application but leave bandwidth limiter daemon running\n• Close application and STOP bandwidth limiter daemon (will stop limiter)",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("leave", "Close GUI (Leave Daemon)")
+        dialog.add_response("stop", "Close & Stop Daemon")
+        
+        dialog.set_response_appearance("stop", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_response_appearance("leave", Adw.ResponseAppearance.DEFAULT)
+        
+        def on_response(dlg, response):
+            if response == "leave":
+                self._bypass_close = True
+                self.close()
+            elif response == "stop":
+                try:
+                    self.ipc_client.stop_daemon()
+                except Exception as e:
+                    print("Error sending stop_daemon:", e)
+                self._bypass_close = True
+                self.close()
+
+        dialog.connect("response", on_response)
+        dialog.present()
+        return True
 
     def _build_ui(self):
         toolbar_view = Adw.ToolbarView()
@@ -253,30 +283,47 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
         curr_active = self.tree_store.get_value(tree_iter, 6)
         row_id = self.tree_store.get_value(tree_iter, 7)
 
-        if not entity_name or not row_id or not row_id.startswith("proc_"):
+        if not entity_name or not row_id:
             return
 
-        target_name = entity_name.split(" (")[0].strip().lower()
+        if row_id.startswith("proc_"):
+            target_type = "process"
+            target_name = entity_name.split(" (")[0].strip().lower()
+        elif row_id.startswith("user_"):
+            target_type = "user"
+            target_name = row_id.replace("user_", "", 1).strip().lower()
+        else:
+            return
+
         new_enabled = not curr_active
 
         # Find existing rule for this target if present
         existing_rule = None
         for r in self.active_rules.values():
-            if r.get("target_type") == "process" and r.get("target_value", "").strip().lower() == target_name:
+            if r.get("target_type") == target_type and r.get("target_value", "").strip().lower() == target_name:
                 existing_rule = r
                 break
 
+        if not existing_rule and new_enabled:
+            # Prompt user to configure new rule rather than defaulting to 10 Mbps silently
+            self._open_rule_dialog(rule_data=None, default_target_type=target_type, default_target_value=target_name)
+            return
+
         r_id = existing_rule.get("id") if existing_rule else f"rule_{int(time.time()*1000)}"
         dl_lim = existing_rule.get("dl_limit", "10.0 Mbps") if existing_rule else "10.0 Mbps"
-        ul_lim = existing_rule.get("ul_limit", "0") if existing_rule else "0"
+        ul_lim = existing_rule.get("ul_limit", "1.0 Mbps") if existing_rule else "1.0 Mbps"
         prio = existing_rule.get("priority", "Normal") if existing_rule else "Normal"
+        dl_en = existing_rule.get("dl_enabled", True) if existing_rule else True
+        ul_en = existing_rule.get("ul_enabled", True) if existing_rule else True
 
         self.ipc_client.set_rule(
             rule_id=r_id,
-            target_type="process",
+            target_type=target_type,
             target_value=target_name,
             dl_limit=dl_lim,
             ul_limit=ul_lim,
+            dl_enabled=dl_en,
+            ul_enabled=ul_en,
             priority=prio,
             enabled=new_enabled
         )
@@ -290,6 +337,8 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
         dl = rule_data.get("dl_limit", "0")
         ul = rule_data.get("ul_limit", "0")
         prio = rule_data.get("priority", "Normal")
+        dl_en = rule_data.get("dl_enabled", True)
+        ul_en = rule_data.get("ul_enabled", True)
 
         self.ipc_client.set_rule(
             rule_id=r_id,
@@ -297,6 +346,8 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
             target_value=t_val,
             dl_limit=dl,
             ul_limit=ul,
+            dl_enabled=dl_en,
+            ul_enabled=ul_en,
             priority=prio,
             enabled=state
         )
@@ -405,8 +456,17 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
         rule_identifier = model.get_value(iter_, 7)
 
         # Parse process or connection details for dialog
-        t_type = "process"
-        t_val = entity_name.split(" (")[0].strip()  # Get process name (e.g. "firefox")
+        if not rule_identifier:
+            return
+
+        if rule_identifier.startswith("proc_"):
+            t_type = "process"
+            t_val = entity_name.split(" (")[0].strip()
+        elif rule_identifier.startswith("user_"):
+            t_type = "user"
+            t_val = rule_identifier.replace("user_", "", 1).strip()
+        else:
+            return
 
         # Find if a rule ALREADY EXISTS in self.active_rules for this process
         existing_rule = None
@@ -443,17 +503,14 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
             GLib.idle_add(self._apply_snapshot_update, res)
         except Exception as e:
             logger.warning(f"Async fetch snapshot error: {e}")
-        finally:
-            self._fetching_snapshot = False
+            GLib.idle_add(self._clear_fetching_flag)
+
+    def _clear_fetching_flag(self):
+        self._fetching_snapshot = False
+        return False
 
     def _apply_snapshot_update(self, res: dict):
-        try:
-            with open("/tmp/gui_snapshot.log", "a") as f:
-                import json
-                f.write(f"Snapshot update: {json.dumps(res)}\n")
-        except:
-            pass
-
+        self._fetching_snapshot = False
         if not res or res.get("status") != "ok":
             if res and res.get("message"):
                 logger.warning(f"Snapshot poll failed: {res.get('message')}")
@@ -525,13 +582,15 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
 
             raw_dl = proc_rule.get("dl_limit", "Unlimited") if proc_rule else "Unlimited"
             raw_ul = proc_rule.get("ul_limit", "Unlimited") if proc_rule else "Unlimited"
+            dl_en = proc_rule.get("dl_enabled", True) if proc_rule else True
+            ul_en = proc_rule.get("ul_enabled", True) if proc_rule else True
 
-            if not raw_dl or raw_dl in ("0", "0.0 Mbps", "0 Mbps", "0.0 MB/s", "0.0 Kbps", "0.0 KB/s"):
+            if not dl_en or not raw_dl or raw_dl in ("0", "0.0 Mbps", "0 Mbps", "0.0 MB/s", "0.0 Kbps", "0.0 KB/s"):
                 dl_lim = "Unlimited"
             else:
                 dl_lim = raw_dl
 
-            if not raw_ul or raw_ul in ("0", "0.0 Mbps", "0 Mbps", "0.0 MB/s", "0.0 Kbps", "0.0 KB/s"):
+            if not ul_en or not raw_ul or raw_ul in ("0", "0.0 Mbps", "0 Mbps", "0.0 MB/s", "0.0 Kbps", "0.0 KB/s"):
                 ul_lim = "Unlimited"
             else:
                 ul_lim = raw_ul
@@ -574,6 +633,10 @@ class BandwidthLimiterApp(Adw.Application):
         )
 
     def do_activate(self):
+        settings = Gtk.Settings.get_default()
+        if settings:
+            settings.set_property("gtk-decoration-layout", "menu:minimize,maximize,close")
+
         win = self.props.active_window
         if not win:
             win = BandwidthLimiterWindow(self)

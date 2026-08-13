@@ -86,11 +86,11 @@ class RuleDialog(Adw.Window):
         page.add(group_target)
 
         self.type_combo = Adw.ComboRow(title="Entity Type")
-        type_model = Gtk.StringList.new(["Process", "User", "Connection", "Global"])
+        type_model = Gtk.StringList.new(["Process", "User", "Global"])
         self.type_combo.set_model(type_model)
         
         target_type_str = self.rule_data.get("target_type", default_target_type).capitalize()
-        for idx, item in enumerate(["Process", "User", "Connection", "Global"]):
+        for idx, item in enumerate(["Process", "User", "Global"]):
             if item.lower() == target_type_str.lower():
                 self.type_combo.set_selected(idx)
                 break
@@ -107,14 +107,14 @@ class RuleDialog(Adw.Window):
         self.dl_enable_switch = Adw.SwitchRow(title="Enable Download Limit")
         existing_dl = self.rule_data.get("dl_limit", "0")
         rule_is_enabled = self.rule_data.get("enabled", False) if self.rule_data else False
-        has_dl = rule_is_enabled and bool(existing_dl and existing_dl != "0" and existing_dl.lower() != "unlimited") if self.rule_data else False
+        has_dl = self.rule_data.get("dl_enabled", True) if self.rule_data else False
         self.dl_enable_switch.set_active(has_dl)
         group_dl.add(self.dl_enable_switch)
 
-        self.dl_spin = Adw.SpinRow.new_with_range(0.1, 10000.0, 1.0)
+        self.dl_spin = Adw.SpinRow.new_with_range(0.0, 10000.0, 1.0)
         self.dl_spin.set_title("Download Speed Limit")
         self.dl_spin.set_digits(1)
-        self.dl_spin.set_value(self._parse_numeric_rate(existing_dl) if (existing_dl and existing_dl != "0") else 2.0)
+        self.dl_spin.set_value(self._parse_numeric_rate(existing_dl) if existing_dl else 10.0)
         group_dl.add(self.dl_spin)
 
         self.dl_unit_combo = Adw.ComboRow(title="Unit")
@@ -129,14 +129,14 @@ class RuleDialog(Adw.Window):
 
         self.ul_enable_switch = Adw.SwitchRow(title="Enable Upload Limit")
         existing_ul = self.rule_data.get("ul_limit", "0")
-        has_ul = rule_is_enabled and bool(existing_ul and existing_ul != "0" and existing_ul.lower() != "unlimited") if self.rule_data else False
+        has_ul = self.rule_data.get("ul_enabled", True) if self.rule_data else False
         self.ul_enable_switch.set_active(has_ul)
         group_ul.add(self.ul_enable_switch)
 
-        self.ul_spin = Adw.SpinRow.new_with_range(0.1, 10000.0, 1.0)
+        self.ul_spin = Adw.SpinRow.new_with_range(0.0, 10000.0, 1.0)
         self.ul_spin.set_title("Upload Speed Limit")
         self.ul_spin.set_digits(1)
-        self.ul_spin.set_value(self._parse_numeric_rate(existing_ul) if (existing_ul and existing_ul != "0") else 1.0)
+        self.ul_spin.set_value(self._parse_numeric_rate(existing_ul) if existing_ul else 10.0)
         group_ul.add(self.ul_spin)
 
         self.ul_unit_combo = Adw.ComboRow(title="Unit")
@@ -184,29 +184,30 @@ class RuleDialog(Adw.Window):
         return units[idx] if idx < len(units) else "Mbps"
 
     def _on_save_clicked(self, button):
-        t_type = ["process", "user", "connection", "global"][self.type_combo.get_selected()]
+        t_type = ["process", "user", "global"][self.type_combo.get_selected()]
         t_val = self.target_entry.get_text().strip()
 
         if t_type != "global" and not t_val:
-            # Target value required for process/user/connection
+            self.target_entry.add_css_class("error")
+            self.target_entry.set_title("Target Name / PID (REQUIRED)")
             return
+            
+        self.target_entry.remove_css_class("error")
 
-        dl_str = "0"
-        if self.dl_enable_switch.get_active():
-            val = self.dl_spin.get_value()
-            unit = self._get_unit_suffix(self.dl_unit_combo.get_selected())
-            dl_str = f"{val:.1f} {unit}"
+        dl_en = self.dl_enable_switch.get_active()
+        val = self.dl_spin.get_value()
+        unit = self._get_unit_suffix(self.dl_unit_combo.get_selected())
+        dl_str = f"{val:.1f} {unit}"
 
-        ul_str = "0"
-        if self.ul_enable_switch.get_active():
-            val = self.ul_spin.get_value()
-            unit = self._get_unit_suffix(self.ul_unit_combo.get_selected())
-            ul_str = f"{val:.1f} {unit}"
+        ul_en = self.ul_enable_switch.get_active()
+        val = self.ul_spin.get_value()
+        unit = self._get_unit_suffix(self.ul_unit_combo.get_selected())
+        ul_str = f"{val:.1f} {unit}"
 
         prio_map = {0: "High", 1: "Normal", 2: "Low"}
         prio_str = prio_map.get(self.prio_combo.get_selected(), "Normal")
 
-        is_rule_active = self.dl_enable_switch.get_active() or self.ul_enable_switch.get_active()
+        is_rule_active = dl_en or ul_en
 
         self.ipc_client.set_rule(
             rule_id=self.rule_id,
@@ -214,6 +215,8 @@ class RuleDialog(Adw.Window):
             target_value=t_val,
             dl_limit=dl_str,
             ul_limit=ul_str,
+            dl_enabled=dl_en,
+            ul_enabled=ul_en,
             priority=prio_str,
             enabled=is_rule_active
         )
