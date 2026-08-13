@@ -236,6 +236,35 @@ class DaemonService:
                 
                 if os.geteuid() == 0:
                     await loop.run_in_executor(None, self.sync_rules)
+                    
+                    # Fetch hardware accurate TC stats for managed processes
+                    tc_rates = await loop.run_in_executor(None, self.tc_engine.get_live_rates)
+                    if tc_rates:
+                        for rule_id, rates in tc_rates.items():
+                            active_data = self.tc_engine.active_classes.get(rule_id)
+                            if not active_data: continue
+                            
+                            t_val = active_data.get("target_value", "").lower()
+                            t_type = active_data.get("target_type", "")
+                            
+                            for proc in self.cached_snapshot.get("processes", []):
+                                p_name = proc["name"].lower()
+                                p_pid = str(proc["pid"])
+                                p_simple = p_name.split(" ")[0].strip()
+                                
+                                is_match = False
+                                if t_type == "process":
+                                    if t_val == p_simple or t_val in p_simple or p_simple in t_val:
+                                        is_match = True
+                                    elif t_val == p_pid:
+                                        is_match = True
+                                
+                                if is_match:
+                                    proc["dl_rate_bps"] = rates["dl_bps"]
+                                    proc["ul_rate_bps"] = rates["ul_bps"]
+                                    proc["dl_rate_bytes"] = rates["dl_bps"] / 8
+                                    proc["ul_rate_bytes"] = rates["ul_bps"] / 8
+                                    
             except Exception as e:
                 logger.error(f"Error in sync loop: {e}")
             await asyncio.sleep(1.0)

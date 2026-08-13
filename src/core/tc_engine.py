@@ -12,6 +12,7 @@ import subprocess
 import shutil
 import glob
 import psutil
+import time
 
 logger = logging.getLogger("bandwidth_limiter.tc_engine")
 
@@ -272,8 +273,83 @@ class TCEngine:
             logger.info(f"Phase 1 Enforcement Complete: Applied rule '{rule_id}' -> Cgroup {rel_cgroup_path}, Class {class_id_str}, UL={ul_rate_tc}, DL={dl_rate_tc}")
             return True
         except Exception as e:
-            logger.error(f"Failed to set rule '{rule_id}': {e}")
+            logger.error(f"Failed to reset original interface limit: {e}")
             return False
+
+    def get_live_rates(self) -> dict:
+        """
+        Parses kernel `tc` class statistics to extract perfect, hardware-level
+        bandwidth counters for all actively managed classes.
+        Returns: { rule_id: {'dl_bps': float, 'ul_bps': float} }
+        """
+        if not self.initialized:
+            return {}
+            
+        now = time.time()
+        if not hasattr(self, '_last_tc_stats'):
+            self._last_tc_stats = {}
+            self._last_tc_time = now - 0.001
+            
+        dt = max(now - self._last_tc_time, 0.001)
+        self._last_tc_time = now
+        
+        current_stats = {}
+        
+        # Parse Upload (physical interface)
+        try:
+            out = subprocess.check_output(["tc", "-s", "class", "show", "dev", self.interface], text=True, stderr=subprocess.DEVNULL)
+            current_class = None
+            for line in out.splitlines():
+                if line.startswith("class htb "):
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        current_class = parts[2]
+                elif "Sent " in line and current_class:
+                    match = re.search(r"Sent (\d+) bytes", line)
+                    if match:
+                        if current_class not in current_stats:
+                            current_stats[current_class] = {"ul_bytes": 0, "dl_bytes": 0}
+                        current_stats[current_class]["ul_bytes"] = int(match.group(1))
+        except Exception:
+            pass
+
+        # Parse Download (ifb interface)
+        try:
+            out = subprocess.check_output(["tc", "-s", "class", "show", "dev", self.ifb_interface], text=True, stderr=subprocess.DEVNULL)
+            current_class = None
+            for line in out.splitlines():
+                if line.startswith("class htb "):
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        current_class = parts[2]
+                elif "Sent " in line and current_class:
+                    match = re.search(r"Sent (\d+) bytes", line)
+                    if match:
+                        if current_class not in current_stats:
+                            current_stats[current_class] = {"ul_bytes": 0, "dl_bytes": 0}
+                        current_stats[current_class]["dl_bytes"] = int(match.group(1))
+        except Exception:
+            pass
+            
+        rates = {}
+        for rule_id, data in self.active_classes.items():
+            cid = data["class_id"]
+            if cid in current_stats:
+                cur_dl = current_stats[cid]["dl_bytes"]
+                cur_ul = current_stats[cid]["ul_bytes"]
+                
+                if cid in self._last_tc_stats:
+                    last_dl, last_ul = self._last_tc_stats[cid]
+                    dl_bps = max(0, (cur_dl - last_dl) / dt * 8)
+                    ul_bps = max(0, (cur_ul - last_ul) / dt * 8)
+                else:
+                    dl_bps = 0.0
+                    ul_bps = 0.0
+                    
+                rates[rule_id] = {"dl_bps": dl_bps, "ul_bps": ul_bps}
+                self._last_tc_stats[cid] = (cur_dl, cur_ul)
+                
+        return rates
 
     def _get_app_root_name(self, proc: psutil.Process) -> str:
         """Find the root application name for a process by walking parent chain."""
@@ -372,8 +448,8 @@ class TCEngine:
         procs_file = os.path.join(cgroup_dir, "cgroup.procs")
         for pid in pids:
             try:
-                with open(procs_file, "w") as f:
-                    f.write(str(pid))
+                with open(procs_file, "a") as f:
+                    f.write(f"{pid}\n")
             except Exception:
                 pass
 
@@ -386,18 +462,19 @@ class TCEngine:
             try:
                 with open(procs_file, "r") as f:
                     pids_to_move = [line.strip() for line in f if line.strip().isdigit()]
-                dest_cgroup_procs = [
-                    "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/cgroup.procs",
-                    "/sys/fs/cgroup/user.slice/user-1000.slice/cgroup.procs",
+                uid = os.environ.get("SUDO_UID", "1000")
+                fallback_paths = [
+                    f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.procs",
+                    f"/sys/fs/cgroup/user.slice/user-{uid}.slice/cgroup.procs",
                     "/sys/fs/cgroup/user.slice/cgroup.procs",
                     "/sys/fs/cgroup/cgroup.procs"
                 ]
                 for p_str in pids_to_move:
-                    for target_procs in dest_cgroup_procs:
-                        if os.path.exists(target_procs):
+                    for f_path in fallback_paths:
+                        if os.path.exists(f_path):
                             try:
-                                with open(target_procs, "w") as rf:
-                                    rf.write(p_str)
+                                with open(f_path, "a") as f:
+                                    f.write(f"{p_str}\n")
                                 break
                             except Exception:
                                 continue

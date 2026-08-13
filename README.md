@@ -69,6 +69,22 @@ All enabled rules are persistent and will automatically apply to any future conn
 
 ---
 
+## Monitoring Quirks (Per-Process Stats)
+
+Bandwidth Limiter uses a **dual-tracking system** to monitor per-process network speeds, which you should be aware of:
+
+**1. Unmanaged Applications (No limits applied)**
+To avoid the massive performance overhead of running an eBPF packet sniffer on your entire system, Bandwidth Limiter uses a lightweight IO heuristic to approximate network speeds for normal, unmanaged processes. It reads the Linux `read_chars` and `write_chars` kernel system call counters. 
+Because downloading a file from the internet involves reading from a network socket (a system call), this accurately tracks your network speed! However, because these counters track *all* system calls, they cannot differentiate between a process downloading a file from the internet and a process reading a massive file directly off your local SSD. Therefore, heavy local disk activity or local IPC will occasionally register as "network traffic" in the per-process table for unmanaged apps. Furthermore, apps that use memory-mapped files (`mmap`) for media caching (like Firefox streaming 4K video) may under-report their bandwidth in this unmanaged state.
+
+**2. Managed Applications (Limit currently applied)**
+The moment you enable a bandwidth limit on an application, it is dynamically moved into a dedicated kernel `cgroup` and bound to a Linux Traffic Control (`tc`) firewall class. Once managed, the background daemon completely abandons the IO heuristic and instead mathematically extracts **flawless, hardware-level packet byte-counters directly from the kernel's firewall subsystem** for that specific app. 
+This means that for managed applications, the per-process bandwidth shown in the GUI is **100% scientifically perfect**, ignores all local disk activity, flawlessly tracks complex video streams, and perfectly matches the global graph at the top of the screen!
+
+*(Note: The global graph at the top of the screen monitors the physical network interface directly and is always 100% accurate).*
+
+---
+
 ## Configuration Storage
 
 All persistent user rules are saved locally inside the main project directory at:

@@ -19,9 +19,9 @@ SYSTEM_PARENTS = (
 
 class ProcessMonitor:
     def __init__(self):
+        self.last_tree_io = {}
         self.last_time = time.time()
         self.last_system_net = psutil.net_io_counters()
-        self.last_tree_io = {}  # root_pid -> (read_chars, write_chars, timestamp)
         self.user_cache = {}   # uid -> username
 
     def get_username(self, uid: int) -> str:
@@ -153,8 +153,10 @@ class ProcessMonitor:
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
 
-        # 2. Measure combined IO bytes for each app tree family
+        # 2. Measure combined network IO bytes for each app tree family
+        now = time.time()
         proc_list = []
+        new_tree_io = {}
 
         for root_pid, fam in app_families.items():
             r_tot = 0
@@ -163,42 +165,48 @@ class ProcessMonitor:
                 try:
                     p = psutil.Process(pid)
                     io = p.io_counters()
-                    r_tot += getattr(io, 'read_chars', io.read_bytes)
-                    w_tot += io.write_bytes
-                except Exception:
+                    r_tot += getattr(io, 'read_chars', getattr(io, 'read_bytes', 0))
+                    w_tot += getattr(io, 'write_chars', getattr(io, 'write_bytes', 0))
+                except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError):
                     pass
-
-            # Calculate speed delta
+            
             dl_bps = 0.0
             ul_bps = 0.0
+            smoothed_dl = 0.0
+            smoothed_ul = 0.0
+            
             if root_pid in self.last_tree_io:
-                l_r, l_w, l_t = self.last_tree_io[root_pid]
+                l_r, l_w, l_t, l_sdl, l_sul = self.last_tree_io[root_pid]
                 dt = max(now - l_t, 0.001)
                 if dt > 0 and r_tot >= l_r and w_tot >= l_w:
                     r_delta = (r_tot - l_r) / dt * 8
                     w_delta = (w_tot - l_w) / dt * 8
-                    # Download rate is the incoming socket read or disk cache write delta
-                    dl_bps = max(r_delta, w_delta)
-                    # Upload rate is true outbound network socket traffic
-                    ul_bps = min(r_delta, w_delta) if fam["connections"] else 0.0
-
-            # Always update last_tree_io for the next delta calculation
-            self.last_tree_io[root_pid] = (r_tot, w_tot, now)
-
-            # Include all application processes in proc_list so they are always visible in GUI
+                    
+                    raw_dl = max(r_delta, w_delta)
+                    raw_ul = min(r_delta, w_delta)
+                    
+                    # Apply Exponential Moving Average (EMA) to smooth out userspace read bursts
+                    # Userspace apps read kernel buffers in chunks, causing massive spikes.
+                    # The network card (global bandwidth) receives smoothly. EMA bridges this gap.
+                    alpha = 0.15 # 15% new data, 85% historical
+                    smoothed_dl = (raw_dl * alpha) + (l_sdl * (1.0 - alpha))
+                    smoothed_ul = (raw_ul * alpha) + (l_sul * (1.0 - alpha))
+                    
+                    dl_bps = smoothed_dl
+                    ul_bps = smoothed_ul
+                    
+            new_tree_io[root_pid] = (r_tot, w_tot, now, smoothed_dl, smoothed_ul)
+                    
             fam["dl_rate_bps"] = dl_bps
             fam["ul_rate_bps"] = ul_bps
             fam["dl_rate_bytes"] = dl_bps / 8
             fam["ul_rate_bytes"] = ul_bps / 8
             fam["child_pids"] = list(fam["pids"])
             del fam["pids"]
+            
             proc_list.append(fam)
-
-        # Clean stale tree IO entries
-        active_root_pids = set(app_families.keys())
-        stale_pids = [p for p in self.last_tree_io if p not in active_root_pids]
-        for p in stale_pids:
-            del self.last_tree_io[p]
+            
+        self.last_tree_io = new_tree_io
 
         proc_list.sort(key=lambda x: x["dl_rate_bps"] + x["ul_rate_bps"], reverse=True)
         return proc_list
