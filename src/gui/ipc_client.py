@@ -1,65 +1,72 @@
 """IPC Socket Client for BandwidthLimiter GUI.
 
-Handles communication with the background daemon over Unix domain socket.
+Handles communication with the on-demand privileged daemon over its Unix
+domain socket in /run/bandwidth-limiter. There is a single canonical socket
+path (root-owned runtime directory), and connection errors are reported
+precisely so the GUI can surface them instead of failing silently.
 """
 
 import json
 import logging
-import os
 import socket
+
+from src.core.paths import SOCKET_PATH
 
 logger = logging.getLogger("bandwidth_limiter.ipc_client")
 
-SOCKET_PATHS = [
-    "/tmp/bandwidth-limiter.sock",
-    "/run/bandwidth-limiter.sock"
-]
 
 class IPCClient:
-    def __init__(self):
-        self.socket_path = self._find_active_socket()
-
-    def _find_active_socket(self) -> str:
-        for p in SOCKET_PATHS:
-            if os.path.exists(p):
-                return p
-        return "/tmp/bandwidth-limiter.sock"
+    def __init__(self, socket_path: str = None):
+        self.socket_path = socket_path or SOCKET_PATH
 
     def send_request(self, action: str, **kwargs) -> dict:
-        """Send JSON-RPC request to daemon and return response."""
-        self.socket_path = self._find_active_socket()
-        if not os.path.exists(self.socket_path):
-            return {"status": "error", "message": f"Daemon socket '{self.socket_path}' not found."}
-
+        """Send a JSON request to the daemon and return the response dict."""
+        req = {"action": action, **kwargs}
+        buf = b""
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.settimeout(5.0)
-            sock.connect(self.socket_path)
-
-            req = {"action": action, **kwargs}
-            sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
-
-            buf = ""
-            while True:
-                chunk = sock.recv(4096).decode("utf-8")
-                if not chunk:
-                    break
-                buf += chunk
-                if "\n" in buf:
-                    break
-
-            sock.close()
-            if buf.strip():
-                return json.loads(buf.strip())
+            try:
+                sock.connect(self.socket_path)
+                sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
+                while b"\n" not in buf:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+            finally:
+                sock.close()
+        except FileNotFoundError:
+            return {"status": "error",
+                    "message": f"Daemon socket '{self.socket_path}' not found. "
+                               "The daemon is not running."}
+        except ConnectionRefusedError:
+            return {"status": "error",
+                    "message": f"Daemon socket '{self.socket_path}' is stale. "
+                               "Restart the application to start a new daemon."}
+        except socket.timeout:
+            return {"status": "error", "message": "Daemon did not respond in time."}
+        except PermissionError:
+            return {"status": "error",
+                    "message": f"Not authorized to connect to '{self.socket_path}'."}
         except Exception as e:
-            logger.warning(f"IPC request error ({action}): {e}")
+            logger.warning("IPC request error (%s): %s", action, e)
             return {"status": "error", "message": str(e)}
-        return {"status": "error", "message": "Empty response"}
+
+        if not buf.strip():
+            return {"status": "error", "message": "Empty response from daemon"}
+        try:
+            return json.loads(buf.decode("utf-8"))
+        except Exception as e:
+            return {"status": "error", "message": f"Invalid response from daemon: {e}"}
 
     def get_snapshot(self) -> dict:
         return self.send_request("get_snapshot")
 
-    def set_rule(self, target_type: str, target_value: str, dl_limit: str, ul_limit: str, dl_enabled: bool = True, ul_enabled: bool = True, priority: str = "Normal", enabled: bool = True, rule_id: str = None, name: str = "") -> dict:
+    def set_rule(self, target_type: str, target_value: str, dl_limit: str, ul_limit: str,
+                 dl_enabled: bool = True, ul_enabled: bool = True,
+                 priority: str = "Normal", enabled: bool = True,
+                 rule_id: str = None, name: str = "") -> dict:
         return self.send_request(
             "set_rule",
             id=rule_id,
@@ -71,7 +78,7 @@ class IPCClient:
             ul_enabled=ul_enabled,
             priority=priority,
             enabled=enabled,
-            name=name
+            name=name,
         )
 
     def delete_rule(self, rule_id: str) -> dict:

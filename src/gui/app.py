@@ -8,6 +8,7 @@ import sys
 import os
 import logging
 import threading
+import time
 import gi
 
 gi.require_version('Gtk', '4.0')
@@ -19,6 +20,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 
 from src.gui.ipc_client import IPCClient
 from src.gui.widgets import RuleDialog, TrafficGraphWidget
+from src.core.targets import match_process
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("bandwidth_limiter.gui")
@@ -40,6 +42,13 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
         self.search_filter = ""
         self.active_rules = {}
         self.current_snapshot = {}
+        self.rule_status = {}
+        # Row ids (proc_<pid>) the user manually collapsed; preserved across
+        # tree rebuilds so expand state is not reset every poll.
+        self._collapsed_rows = set()
+        self._rebuilding_tree = False
+        self._last_tree_hash = None
+        self._toast_overlay = None
 
         self._build_ui()
         
@@ -97,15 +106,32 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
                 self.close()
             elif response == "stop":
                 try:
-                    self.ipc_client.stop_daemon()
+                    res = self.ipc_client.stop_daemon()
+                    if res.get("status") != "ok":
+                        logger.warning("stop_daemon failed: %s",
+                                       res.get("error") or res.get("message") or "unknown error")
                 except Exception as e:
-                    print("Error sending stop_daemon:", e)
+                    logger.warning("Error sending stop_daemon: %s", e)
                 self._bypass_close = True
                 self.close()
 
         dialog.connect("response", on_response)
         dialog.present()
         return True
+
+    def _show_toast(self, message: str):
+        """Surface an error/status message to the user instead of failing silently."""
+        logger.error(message)
+        if self._toast_overlay is not None:
+            self._toast_overlay.add_toast(Adw.Toast(title=message))
+
+    def _limit_display(self, enabled, raw_limit) -> str:
+        if not enabled:
+            return "off"
+        if not raw_limit or str(raw_limit) in ("0", "0.0 Mbps", "0 Mbps", "0.0 MB/s",
+                                               "0.0 Kbps", "0.0 KB/s", "unlimited"):
+            return "Unlimited"
+        return str(raw_limit)
 
     def _build_ui(self):
         toolbar_view = Adw.ToolbarView()
@@ -136,7 +162,9 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
 
         # Main Layout Container with ViewStack
         main_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        toolbar_view.set_content(main_vbox)
+        self._toast_overlay = Adw.ToastOverlay()
+        self._toast_overlay.set_child(main_vbox)
+        toolbar_view.set_content(self._toast_overlay)
 
         # ViewStack & Switcher
         self.stack = Adw.ViewStack()
@@ -172,7 +200,7 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
 
         # Summary Bar (Global Speed Indicator)
         summary_card = Gtk.Frame()
-        summary_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=24)
+        summary_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
         summary_box.set_margin_top(10)
         summary_box.set_margin_bottom(10)
         summary_box.set_margin_start(16)
@@ -180,11 +208,15 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
 
         self.lbl_global_dl = Gtk.Label(label="<b>Download:</b> 0.0 Mbps", use_markup=True)
         self.lbl_global_ul = Gtk.Label(label="<b>Upload:</b> 0.0 Mbps", use_markup=True)
-        self.lbl_global_count = Gtk.Label(label="<b>Active Processes:</b> 0", use_markup=True)
+        self.lbl_global_count = Gtk.Label(label="<b>Processes:</b> 0", use_markup=True)
+        self.lbl_interface = Gtk.Label(label="<b>Interface:</b> —", use_markup=True)
+        self.lbl_global_limit = Gtk.Label(label="<b>Global limit:</b> none", use_markup=True)
 
         summary_box.append(self.lbl_global_dl)
         summary_box.append(self.lbl_global_ul)
         summary_box.append(self.lbl_global_count)
+        summary_box.append(self.lbl_interface)
+        summary_box.append(self.lbl_global_limit)
         summary_card.set_child(summary_box)
         vbox.append(summary_card)
 
@@ -252,6 +284,10 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
         # Action: Double click process to open Limit Dialog
         self.tree_view.connect("row-activated", self._on_tree_row_activated)
 
+        # Track manual collapse state so rebuilds preserve it
+        self.tree_view.connect("row-collapsed", self._on_row_collapsed)
+        self.tree_view.connect("row-expanded", self._on_row_expanded)
+
         scrolled.set_child(self.tree_view)
         vbox.append(scrolled)
 
@@ -316,7 +352,7 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
         dl_en = existing_rule.get("dl_enabled", True) if existing_rule else True
         ul_en = existing_rule.get("ul_enabled", True) if existing_rule else True
 
-        self.ipc_client.set_rule(
+        res = self.ipc_client.set_rule(
             rule_id=r_id,
             target_type=target_type,
             target_value=target_name,
@@ -328,9 +364,19 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
             enabled=new_enabled
         )
 
+        if res.get("status") != "ok":
+            error = res.get("error") or res.get("message") or "unknown error"
+            self._show_toast(f"Failed to apply limit for {target_name}: {error}")
+            # Revert the cell to its previous state
+            self.tree_store.set_value(tree_iter, 6, curr_active)
+            return
+
         self.tree_store.set_value(tree_iter, 6, new_enabled)
 
-    def _on_rule_switch_toggled(self, rule_data: dict, state: bool) -> bool:
+    def _on_rule_switch_toggled(self, rule_data: dict, state: bool, switch=None) -> bool:
+        if getattr(self, "_reverting_switch", False):
+            return False
+
         r_id = rule_data.get("id")
         t_type = rule_data.get("target_type", "process")
         t_val = rule_data.get("target_value", "")
@@ -340,7 +386,7 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
         dl_en = rule_data.get("dl_enabled", True)
         ul_en = rule_data.get("ul_enabled", True)
 
-        self.ipc_client.set_rule(
+        res = self.ipc_client.set_rule(
             rule_id=r_id,
             target_type=t_type,
             target_value=t_val,
@@ -351,25 +397,39 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
             priority=prio,
             enabled=state
         )
+        if res.get("status") != "ok":
+            error = res.get("error") or res.get("message") or "unknown error"
+            self._show_toast(f"Failed to update rule: {error}")
+            if switch is not None:
+                # Revert the switch visual state without re-triggering the IPC call
+                self._reverting_switch = True
+                try:
+                    switch.set_active(not state)
+                finally:
+                    self._reverting_switch = False
         return False
 
     def _delete_rule(self, rule_id: str):
-        self.ipc_client.delete_rule(rule_id)
+        res = self.ipc_client.delete_rule(rule_id)
+        if res.get("status") != "ok":
+            error = res.get("error") or res.get("message") or "unknown error"
+            self._show_toast(f"Failed to delete rule: {error}")
+        elif res.get("kernel_cleanup_pending"):
+            self._show_toast("Rule deleted; kernel cleanup will retry automatically")
 
-    def _update_rules_tab(self, rules: dict):
+    def _update_rules_tab(self, rules: dict, rule_status: dict = None):
         try:
-            self._real_update_rules_tab(rules)
-        except Exception as e:
-            with open("/tmp/gui_crash.log", "w") as f:
-                import traceback
-                f.write(traceback.format_exc())
+            self._real_update_rules_tab(rules, rule_status or {})
+        except Exception:
+            logger.exception("Failed to update rules tab")
 
-    def _real_update_rules_tab(self, rules: dict):
+    def _real_update_rules_tab(self, rules: dict, rule_status: dict = None):
         if not hasattr(self, "rules_group"):
             return
+        rule_status = rule_status or {}
 
         import json
-        rules_hash = json.dumps(rules, sort_keys=True)
+        rules_hash = json.dumps([rules, rule_status], sort_keys=True)
         if getattr(self, "_last_rendered_rules", None) == rules_hash:
             return
         self._last_rendered_rules = rules_hash
@@ -387,19 +447,22 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
 
         for r_id, r in list(rules.items()):
             t_type = r.get("target_type", "process").capitalize()
-            t_val = r.get("target_value", "Global")
-            dl = r.get("dl_limit", "Unlimited")
-            ul = r.get("ul_limit", "Unlimited")
+            t_val = r.get("target_value") or "Global"
+            dl = self._limit_display(r.get("dl_enabled", True), r.get("dl_limit", "0"))
+            ul = self._limit_display(r.get("ul_enabled", True), r.get("ul_limit", "0"))
             prio = r.get("priority", "Normal")
             enabled = bool(r.get("enabled", True))
 
             subtitle = f"DL: {dl} | UL: {ul} | Priority: {prio}"
+            status = rule_status.get(r_id)
+            if status and status.get("state") == "failed":
+                subtitle += f" | Apply failed: {status.get('error') or 'unknown error'}"
             row = Adw.ActionRow(title=f"{t_type}: {t_val}", subtitle=subtitle)
 
             # Switch for instant toggling
             switch = Gtk.Switch(valign=Gtk.Align.CENTER)
             switch.set_active(enabled)
-            switch.connect("state-set", lambda sw, state, rule_data=r: self._on_rule_switch_toggled(rule_data, state))
+            switch.connect("state-set", lambda sw, state, rule_data=r: self._on_rule_switch_toggled(rule_data, state, sw))
             row.add_suffix(switch)
 
             # Edit button
@@ -470,13 +533,18 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
 
         # Find if a rule ALREADY EXISTS in self.active_rules for this process
         existing_rule = None
-        p_name_simple = t_val.lower()
         for r in self.active_rules.values():
-            r_val = r.get("target_value", "").lower().strip()
             r_type = r.get("target_type", "").lower()
-            if r_type == t_type and (r_val == p_name_simple or p_name_simple in r_val or r_val in p_name_simple):
-                existing_rule = r
-                break
+            if r_type != t_type:
+                continue
+            if t_type == "process":
+                if match_process(r.get("target_value", ""), name=t_val):
+                    existing_rule = r
+                    break
+            elif t_type == "user":
+                if str(r.get("target_value", "")).strip().lower() == t_val.strip().lower():
+                    existing_rule = r
+                    break
 
         self._open_rule_dialog(rule_data=existing_rule, default_target_type=t_type, default_target_value=t_val)
 
@@ -512,14 +580,20 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
     def _apply_snapshot_update(self, res: dict):
         self._fetching_snapshot = False
         if not res or res.get("status") != "ok":
-            if res and res.get("message"):
-                logger.warning(f"Snapshot poll failed: {res.get('message')}")
+            message = (res or {}).get("message") or (res or {}).get("error") or "daemon unavailable"
+            logger.warning(f"Snapshot poll failed: {message}")
+            # Throttled toast so a dead daemon is visible without spamming
+            now = time.time()
+            if now - getattr(self, "_last_ipc_error_toast", 0) > 10.0:
+                self._last_ipc_error_toast = now
+                self._show_toast(f"Daemon connection problem: {message}")
             return False
 
         snapshot = res.get("snapshot", {})
         rules = res.get("rules", {})
         self.active_rules = rules
         self.current_snapshot = snapshot
+        self.rule_status = res.get("rule_status", {})
 
         # 1. Update Global Header Bar Stats
         g_stats = snapshot.get("global", {})
@@ -528,9 +602,24 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
 
         self.lbl_global_dl.set_markup(f"<b>Download:</b> <span foreground='#3584E4'>{self._format_speed(dl_bps)}</span>")
         self.lbl_global_ul.set_markup(f"<b>Upload:</b> <span foreground='#ED333B'>{self._format_speed(ul_bps)}</span>")
-        
+
         processes = snapshot.get("processes", [])
-        self.lbl_global_count.set_markup(f"<b>Active Processes:</b> {len(processes)}")
+        self.lbl_global_count.set_markup(f"<b>Processes:</b> {len(processes)}")
+
+        interface = snapshot.get("interface") or res.get("interface") or "—"
+        self.lbl_interface.set_markup(f"<b>Interface:</b> {interface}")
+
+        global_rule = next(
+            (r for r in rules.values()
+             if r.get("target_type") == "global" and r.get("enabled")),
+            None
+        )
+        if global_rule:
+            dl_disp = self._limit_display(global_rule.get("dl_enabled", True), global_rule.get("dl_limit", "0"))
+            ul_disp = self._limit_display(global_rule.get("ul_enabled", True), global_rule.get("ul_limit", "0"))
+            self.lbl_global_limit.set_markup(f"<b>Global limit:</b> DL {dl_disp} / UL {ul_disp}")
+        else:
+            self.lbl_global_limit.set_markup("<b>Global limit:</b> none")
 
         # 2. Update Traffic Chart
         self.chart_widget.add_sample(dl_bps, ul_bps)
@@ -539,11 +628,59 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
         self._update_process_tree(processes)
 
         # 4. Update Rules Tab
-        self._update_rules_tab(rules)
+        self._update_rules_tab(rules, self.rule_status)
 
         return False
 
+    def _on_row_collapsed(self, treeview, path):
+        if self._rebuilding_tree or path.get_depth() != 0:
+            return
+        row_iter = self.tree_store.get_iter(path)
+        if row_iter is not None:
+            row_id = self.tree_store.get_value(row_iter, 7)
+            if row_id:
+                self._collapsed_rows.add(row_id)
+
+    def _on_row_expanded(self, treeview, path):
+        if self._rebuilding_tree or path.get_depth() != 0:
+            return
+        row_iter = self.tree_store.get_iter(path)
+        if row_iter is not None:
+            row_id = self.tree_store.get_value(row_iter, 7)
+            if row_id:
+                self._collapsed_rows.discard(row_id)
+
     def _update_process_tree(self, processes: list):
+        # Skip redundant rebuilds when neither process data, rules, nor
+        # display settings changed (keeps idle UI calm and preserves state).
+        render_state = (
+            tuple(
+                (proc.get("pid"), proc.get("name"),
+                 round(float(proc.get("dl_rate_bps", 0.0) or 0.0), 1),
+                 round(float(proc.get("ul_rate_bps", 0.0) or 0.0), 1),
+                 len(proc.get("connections", [])))
+                for proc in processes
+            ),
+            tuple(sorted(
+                (r.get("id"), r.get("target_type"), r.get("target_value"),
+                 r.get("dl_limit"), r.get("ul_limit"), r.get("dl_enabled"),
+                 r.get("ul_enabled"), r.get("priority"), r.get("enabled"))
+                for r in self.active_rules.values()
+            )),
+            self.search_filter,
+            self.display_unit,
+        )
+        if render_state == self._last_tree_hash and self.tree_store.get_iter_first() is not None:
+            return
+        self._last_tree_hash = render_state
+
+        self._rebuilding_tree = True
+        try:
+            self._rebuild_process_tree(processes)
+        finally:
+            self._rebuilding_tree = False
+
+    def _rebuild_process_tree(self, processes: list):
         self.tree_store.clear()
 
         for proc in processes:
@@ -555,47 +692,26 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
             if self.search_filter and self.search_filter not in p_name_lower and self.search_filter not in p_pid:
                 continue
 
-            # Find matching active rule for process (process name first, then PID fallback)
+            # Find matching active rule (exact match on name, exe, or PID)
             proc_rule = None
-            p_simple = p_name_lower.split(" ")[0].strip()
-
             for r in self.active_rules.values():
-                if r.get("target_type") == "process":
-                    r_val = r.get("target_value", "").lower().strip()
-                    if r_val and (r_val == p_simple or r_val in p_simple or p_simple in r_val):
-                        proc_rule = r
-                        break
+                if r.get("target_type") == "process" and match_process(
+                        r.get("target_value", ""), p_name, proc.get("exe", ""), p_pid):
+                    proc_rule = r
+                    break
 
-            if not proc_rule:
-                for r in self.active_rules.values():
-                    if r.get("target_type") == "process":
-                        r_val = r.get("target_value", "").lower().strip()
-                        if r_val == p_pid:
-                            proc_rule = r
-                            break
-
-            raw_enabled = proc_rule.get("enabled", False) if proc_rule else False
-            if isinstance(raw_enabled, str):
-                rule_enabled = raw_enabled.lower() in ("true", "1", "yes")
+            if proc_rule:
+                rule_enabled = bool(proc_rule.get("enabled", False))
+                dl_lim = self._limit_display(proc_rule.get("dl_enabled", True),
+                                             proc_rule.get("dl_limit", "0"))
+                ul_lim = self._limit_display(proc_rule.get("ul_enabled", True),
+                                             proc_rule.get("ul_limit", "0"))
+                prio = proc_rule.get("priority", "Normal")
             else:
-                rule_enabled = bool(raw_enabled)
-
-            raw_dl = proc_rule.get("dl_limit", "Unlimited") if proc_rule else "Unlimited"
-            raw_ul = proc_rule.get("ul_limit", "Unlimited") if proc_rule else "Unlimited"
-            dl_en = proc_rule.get("dl_enabled", True) if proc_rule else True
-            ul_en = proc_rule.get("ul_enabled", True) if proc_rule else True
-
-            if not dl_en or not raw_dl or raw_dl in ("0", "0.0 Mbps", "0 Mbps", "0.0 MB/s", "0.0 Kbps", "0.0 KB/s"):
+                rule_enabled = False
                 dl_lim = "Unlimited"
-            else:
-                dl_lim = raw_dl
-
-            if not ul_en or not raw_ul or raw_ul in ("0", "0.0 Mbps", "0 Mbps", "0.0 MB/s", "0.0 Kbps", "0.0 KB/s"):
                 ul_lim = "Unlimited"
-            else:
-                ul_lim = raw_ul
-
-            prio = proc_rule.get("priority", "Normal") if proc_rule else "Normal"
+                prio = "Normal"
 
             # Top-level Application Row
             p_title = f"{p_name} (PID {p_pid})" if "PID" not in p_name else p_name
@@ -622,7 +738,17 @@ class BandwidthLimiterWindow(Adw.ApplicationWindow):
                     c_title, "-", "-", "-", "-", "-", False, f"conn_{conn['local_address']}"
                 ])
 
-        self.tree_view.expand_all()
+        # Re-expand top-level rows the user has not manually collapsed
+        # (replaces the old expand_all() that reset collapse state every poll).
+        model = self.tree_store
+        row = model.get_iter_first()
+        idx = 0
+        while row is not None:
+            row_id = model.get_value(row, 7)
+            if row_id and row_id not in self._collapsed_rows:
+                self.tree_view.expand_row(Gtk.TreePath.new_from_indices([idx]), False)
+            row = model.iter_next(row)
+            idx += 1
 
 
 class BandwidthLimiterApp(Adw.Application):

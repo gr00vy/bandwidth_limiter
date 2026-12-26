@@ -1,74 +1,106 @@
 #!/usr/bin/env bash
-set -e
-
-# Disable job control messages in subshell
+# Stop the Bandwidth Limiter daemon and remove all kernel bandwidth limits.
+#
+# Order matters: the daemon is asked to stop through its own IPC interface
+# first (it resets kernel state and exits). Only if it does not stop are we
+# escalate to signalling the exact, verified PID. A root-side kernel reset is
+# used only when no live daemon exists, so it can never race a running daemon.
+set -euo pipefail
 set +m
 
-# Always restore terminal TTY state on exit or error
 trap 'stty sane 2>/dev/null || true' EXIT INT TERM
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PID_FILE="/tmp/bandwidth-limiter-daemon.pid"
+RUNTIME_DIR="/run/bandwidth-limiter"
+SOCKET="$RUNTIME_DIR/daemon.sock"
+PID_FILE="$RUNTIME_DIR/daemon.pid"
 
-# Prompt for sudo escalation upfront if not running as root
-if [ "$EUID" -ne 0 ]; then
-    echo "[sudo] Root privileges required to stop daemon and reset kernel network limits:"
-    sudo -v
+echo "Stopping Bandwidth Limiter daemon and removing kernel rules..."
+
+daemon_alive() {
+    [ -f "$PID_FILE" ] || return 1
+    local pid cmdline
+    pid="$(cat "$PID_FILE" 2>/dev/null)" || return 1
+    [ -n "$pid" ] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    # Verify the PID really belongs to our daemon before acting on it.
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" || return 1
+    case "$cmdline" in
+        *daemon/main.py*|*bandwidth-limiter-daemon*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ipc_stop() {
+    python3 -c '
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5)
+try:
+    s.connect(sys.argv[1])
+    s.sendall((json.dumps({"action": "stop_daemon"}) + "\n").encode())
+    print(s.recv(4096).decode(errors="replace").strip())
+except Exception as e:
+    print(f"IPC stop failed: {e}", file=sys.stderr)
+    sys.exit(1)
+finally:
+    s.close()
+' "$SOCKET" 2>/dev/null
+}
+
+# 1) Graceful stop through the daemon's IPC interface.
+if ipc_stop >/dev/null; then
+    for _ in $(seq 1 20); do
+        daemon_alive || break
+        sleep 0.25
+    done
 fi
 
-echo "Stopping Bandwidth Limiter background daemon and removing kernel rules..."
+# 2) Still alive? Signal the exact verified PID.
+if daemon_alive; then
+    PID="$(cat "$PID_FILE")"
+    echo "Daemon did not stop via IPC; sending SIGTERM to PID $PID..."
+    if [ "$EUID" -ne 0 ]; then
+        sudo kill "$PID" 2>/dev/null || true
+    else
+        kill "$PID" 2>/dev/null || true
+    fi
+    for _ in $(seq 1 20); do
+        daemon_alive || break
+        sleep 0.25
+    done
+fi
 
-# 1. Execute TCEngine reset_all in python
-sudo python3 -c "
-import sys, os
-sys.path.insert(0, '$SCRIPT_DIR')
+if daemon_alive; then
+    PID="$(cat "$PID_FILE")"
+    echo "Daemon ignored SIGTERM; sending SIGKILL to PID $PID..."
+    if [ "$EUID" -ne 0 ]; then
+        sudo kill -9 "$PID" 2>/dev/null || true
+    else
+        kill -9 "$PID" 2>/dev/null || true
+    fi
+    sleep 0.5
+fi
+
+# 3) No live daemon: make sure no kernel state is left behind (crash recovery).
+if ! daemon_alive; then
+    PY="$SCRIPT_DIR/.venv/bin/python3"
+    [ -x "$PY" ] || PY="python3"
+    SUDO=""
+    [ "$EUID" -ne 0 ] && SUDO="sudo"
+    $SUDO "$PY" -c '
+import sys
+sys.path.insert(0, sys.argv[1])
 try:
     from src.core.tc_engine import TCEngine
-    eng = TCEngine()
-    eng.reset_all()
-    print('Kernel TC, IFB, nftables, and cgroups cleaned up successfully.')
+    TCEngine().reset_all()
+    print("Kernel TC, IFB, nftables, and cgroups cleaned up.")
 except Exception as e:
-    print('Cleanup notice:', e)
-" || true
-
-# 2. System-level kernel network reset fallback
-IFACE=$(ip route show default 2>/dev/null | grep -oP 'dev \K\S+' | head -n 1 || echo "wlp5s0")
-( sudo tc qdisc del dev "$IFACE" root >/dev/null 2>&1 ) || true
-( sudo tc qdisc del dev "$IFACE" ingress >/dev/null 2>&1 ) || true
-( sudo tc qdisc del dev ifb0 root >/dev/null 2>&1 ) || true
-( sudo tc qdisc del dev ifb0 ingress >/dev/null 2>&1 ) || true
-( sudo ip link set dev ifb0 down >/dev/null 2>&1 ) || true
-( sudo nft delete table inet bandwidth_limiter >/dev/null 2>&1 ) || true
-
-if [ -d "/sys/fs/cgroup/bandwidth_limiter" ]; then
-    ( sudo rmdir /sys/fs/cgroup/bandwidth_limiter >/dev/null 2>&1 ) || true
+    print("Cleanup notice:", e)
+' "$SCRIPT_DIR" 2>/dev/null || true
+    $SUDO rm -f "$SOCKET" "$PID_FILE" 2>/dev/null || true
 fi
 
-# 3. Terminate running background daemon processes silently in subshells
-KILLED=0
-if [ -f "$PID_FILE" ]; then
-    TARGET_PID=$(cat "$PID_FILE" 2>/dev/null || true)
-    if [ -n "$TARGET_PID" ] && kill -0 "$TARGET_PID" 2>/dev/null; then
-        ( sudo kill "$TARGET_PID" >/dev/null 2>&1 ) || true
-        sleep 0.2
-        ( sudo kill -9 "$TARGET_PID" >/dev/null 2>&1 ) || true
-        rm -f "$PID_FILE" 2>/dev/null || true
-        KILLED=1
-    fi
-fi
-
-# Fallback kill routine if PID file is missing or daemon is still running
-if [ "$KILLED" -eq 0 ]; then
-    ( sudo pkill -15 -f "$SCRIPT_DIR/bin/bandwidth-limiter-daemon" >/dev/null 2>&1 ) || true
-    ( sudo pkill -15 -f "bandwidth_limiter.*daemon" >/dev/null 2>&1 ) || true
-    sleep 0.2
-    ( sudo pkill -9 -f "$SCRIPT_DIR/bin/bandwidth-limiter-daemon" >/dev/null 2>&1 ) || true
-fi
-
-( sudo rm -f /tmp/bandwidth-limiter.sock /run/bandwidth-limiter.sock "$PID_FILE" >/dev/null 2>&1 ) || true
-
-# Reset terminal alignment and carriage return to column 0
 stty sane 2>/dev/null || true
 printf "\r"
-
 echo "Bandwidth Limiter daemon stopped and all kernel network limits removed."

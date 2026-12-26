@@ -1,0 +1,32 @@
+{
+  "$schema": "https://app.kilo.ai/config.json",
+  "permission": {
+    "bash": {
+      ".venv/bin/python3 -m pytest *": "allow",
+      ".venv/bin/python3 -m compileall *": "allow",
+      "python3 -m pytest *": "allow",
+      "python3 -m compileall *": "allow",
+      "bash -n *": "allow",
+      "git status*": "allow",
+      "git diff*": "allow",
+      "git log*": "allow",
+      "git show*": "allow",
+      "git ls-files*": "allow",
+      "ls*": "allow",
+      "stat *": "allow",
+      "cat *": "allow",
+      "head *": "allow",
+      "tail *": "allow",
+      "wc *": "allow",
+      "grep *": "allow",
+      "lsmod*": "allow",
+      "uname *": "allow",
+      "uptime*": "allow",
+      "who*": "allow",
+      "pgrep *": "allow",
+      "ps *": "allow",
+      "modprobe -n *": "allow",
+      "nft --version*": "allow"
+    }
+  }
+}

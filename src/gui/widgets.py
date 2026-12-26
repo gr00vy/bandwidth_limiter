@@ -81,6 +81,14 @@ class RuleDialog(Adw.Window):
         page = Adw.PreferencesPage()
         toolbar_view.set_content(page)
 
+        # Error banner, hidden until a save attempt fails
+        self.error_group = Adw.PreferencesGroup()
+        self.error_label = Gtk.Label(xalign=0, use_markup=True)
+        self.error_label.set_wrap(True)
+        self.error_label.set_visible(False)
+        self.error_group.add(self.error_label)
+        page.add(self.error_group)
+
         # Group 1: Target Entity
         group_target = Adw.PreferencesGroup(title="Target Entity")
         page.add(group_target)
@@ -94,11 +102,15 @@ class RuleDialog(Adw.Window):
             if item.lower() == target_type_str.lower():
                 self.type_combo.set_selected(idx)
                 break
+        self.type_combo.connect("notify::selected", self._on_type_changed)
         group_target.add(self.type_combo)
 
         self.target_entry = Adw.EntryRow(title="Target Name / PID / Value")
         self.target_entry.set_text(self.rule_data.get("target_value", default_target_value))
         group_target.add(self.target_entry)
+        # Initial sync of target entry state (Global needs no target) — must
+        # happen after target_entry exists.
+        self._on_type_changed(self.type_combo, None)
 
         # Group 2: Download Limit
         group_dl = Adw.PreferencesGroup(title="Download Limit")
@@ -157,6 +169,25 @@ class RuleDialog(Adw.Window):
         self.prio_combo.set_selected(prio_idx)
         group_prio.add(self.prio_combo)
 
+    def _on_type_changed(self, combo, param):
+        """Global rules limit all traffic on the interface; no target needed."""
+        is_global = combo.get_selected() == 2
+        target_entry = getattr(self, "target_entry", None)
+        if target_entry is None:
+            return
+        target_entry.set_sensitive(not is_global)
+        if is_global:
+            target_entry.set_text("")
+            target_entry.remove_css_class("error")
+            target_entry.set_title("Target Name / PID / Value")
+
+    def _show_error(self, message: str):
+        self.error_label.set_markup(
+            "<span foreground='#f66151'><b>Save failed:</b> "
+            f"{GLib.markup_escape_text(str(message))}</span>"
+        )
+        self.error_label.set_visible(True)
+
     def _parse_numeric_rate(self, rate_str: str) -> float:
         if not rate_str or rate_str == "0" or rate_str.lower() == "unlimited":
             return 10.0
@@ -209,7 +240,7 @@ class RuleDialog(Adw.Window):
 
         is_rule_active = dl_en or ul_en
 
-        self.ipc_client.set_rule(
+        res = self.ipc_client.set_rule(
             rule_id=self.rule_id,
             target_type=t_type,
             target_value=t_val,
@@ -220,6 +251,11 @@ class RuleDialog(Adw.Window):
             priority=prio_str,
             enabled=is_rule_active
         )
+
+        if res.get("status") != "ok":
+            # Keep the dialog open so the user can see and fix the problem.
+            self._show_error(res.get("error") or res.get("message") or "unknown error")
+            return
 
         self.close()
 
