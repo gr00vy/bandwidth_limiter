@@ -158,3 +158,20 @@ failing per-rule later. Manual fallback:
 ```bash
 sudo modprobe nft_socket nft_ct
 ```
+
+---
+
+## License
+
+This project is licensed under the **MIT + No Capture License (MITNC-1.1)**.
+
+- SPDX identifier: `LicenseRef-MITNC-1.1`
+- Full text: [LICENSE](LICENSE)
+
+MITNC-1.1 is a **source-available** license, not an OSI Open Source license.
+It permits using, copying, modifying, merging, publishing, distributing,
+sublicensing and selling the work, with the exclusions in Section 2(a): text
+and data mining rights are reserved, and rights are not granted to parties
+that train or evaluate general-purpose AI models on third-party works while
+keeping asymmetrically capped or gated public offerings. Every copy must keep
+the copyright notice and the license text.
